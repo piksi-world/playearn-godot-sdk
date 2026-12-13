@@ -43,11 +43,16 @@ func send(url: String, method: String, headers: Dictionary, body: Variant) -> Di
 	return completion.result
 
 func wait(seconds: float) -> void:
-	var timer := get_tree().create_timer(seconds, true, false, true)
 	var completion := Completion.new()
-	_waits[timer] = completion
-	timer.timeout.connect(_finish_wait.bind(timer), CONNECT_ONE_SHOT)
+	var deadline := Time.get_ticks_usec() + ceili(seconds * 1000000.0)
+	_schedule_wait(completion, deadline)
 	await completion.finished
+
+func _schedule_wait(completion: Completion, deadline: int) -> void:
+	var remaining := maxf(0.0, (deadline - Time.get_ticks_usec()) / 1000000.0)
+	var timer := get_tree().create_timer(remaining, true, false, true)
+	_waits[timer] = completion
+	timer.timeout.connect(_finish_wait.bind(timer, deadline), CONNECT_ONE_SHOT)
 
 func _exit_tree() -> void:
 	stopping.emit()
@@ -79,11 +84,15 @@ func uuid7() -> String:
 func traceparent() -> String:
 	return "00-%s-%s-01" % [_crypto.generate_random_bytes(16).hex_encode(), _crypto.generate_random_bytes(8).hex_encode()]
 
-func _finish_wait(timer: SceneTreeTimer) -> void:
+func _finish_wait(timer: SceneTreeTimer, deadline: int) -> void:
 	var completion: Completion = _waits.get(timer)
 	_waits.erase(timer)
-	if completion != null:
-		completion.resolve({})
+	if completion == null:
+		return
+	if Time.get_ticks_usec() < deadline:
+		_schedule_wait(completion, deadline)
+		return
+	completion.resolve({})
 
 func _complete(result: int, status: int, headers: PackedStringArray, body: PackedByteArray, request: HTTPRequest) -> void:
 	var completion: Completion = _requests.get(request)

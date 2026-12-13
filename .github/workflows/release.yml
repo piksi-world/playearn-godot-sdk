@@ -71,9 +71,18 @@ jobs:
                   push_error("PlayEarn Autoload did not load")
                   quit(1)
                   return
+              var transport := preload("res://addons/playearn/http.gd").new()
+              root.add_child(transport)
+              await process_frame
+              var started := Time.get_ticks_usec()
+              await transport.wait(0.06)
+              if Time.get_ticks_usec() - started < 60000:
+                  push_error("The transport wait returned before its deadline")
+                  quit(1)
+                  return
               quit(0)
           EOF
-          .temp/tools/Godot_v4.7.1-stable_linux.x86_64 --headless --path .temp/godot --script res://check.gd
+          .temp/tools/Godot_v4.7.1-stable_linux.x86_64 --headless --max-fps 30 --path .temp/godot --script res://check.gd
       - name: Read and compile the Roblox model in Lune
         if: endsWith(steps.pack.outputs.path, '.rbxmx')
         env:
