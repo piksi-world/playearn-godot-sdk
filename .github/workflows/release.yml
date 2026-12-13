@@ -1,0 +1,131 @@
+name: Release SDK
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Existing version tag to release
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: false
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+
+jobs:
+  package:
+    if: github.event_name == 'push' || github.ref_name == github.event.repository.default_branch
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+      - id: pack
+        env:
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          git merge-base --is-ancestor HEAD "origin/$DEFAULT_BRANCH"
+          artifact=$(python3 .github/scripts/pack-engine-sdk.py --package . --output .temp/release --tag "$RELEASE_TAG")
+          echo "path=$artifact" >> "$GITHUB_OUTPUT"
+          cd .temp/release
+          sha256sum "${artifact##*/}" > SHA256SUMS
+      - name: Open the addon as an Autoload in Godot
+        if: endsWith(steps.pack.outputs.path, '.zip')
+        env:
+          ARTIFACT: ${{ steps.pack.outputs.path }}
+        run: |
+          mkdir -p .temp/godot .temp/tools
+          curl -fsSL https://github.com/godotengine/godot-builds/releases/download/4.7.1-stable/Godot_v4.7.1-stable_linux.x86_64.zip -o .temp/tools/godot.zip
+          echo "c7ff14fd28472c8d4f193043de30278dcf7e5241a1dcf7566b02e27addaa33ba  .temp/tools/godot.zip" | sha256sum -c -
+          unzip -q .temp/tools/godot.zip -d .temp/tools
+          unzip -q "$ARTIFACT" -d .temp/godot
+          cat > .temp/godot/project.godot <<'EOF'
+          config_version=5
+          [application]
+          config/name="Play.Earn SDK install check"
+          [autoload]
+          PlayEarn="*res://addons/playearn/playearn.gd"
+          [rendering]
+          renderer/rendering_method="gl_compatibility"
+          EOF
+          cat > .temp/godot/check.gd <<'EOF'
+          extends SceneTree
+
+          func _initialize() -> void:
+              check_addon.call_deferred()
+
+          func check_addon() -> void:
+              var addon := root.get_node_or_null("PlayEarn")
+              if addon == null or not addon.has_method("start_test_capture"):
+                  push_error("PlayEarn Autoload did not load")
+                  quit(1)
+                  return
+              quit(0)
+          EOF
+          .temp/tools/Godot_v4.7.1-stable_linux.x86_64 --headless --path .temp/godot --script res://check.gd
+      - name: Read and compile the Roblox model in Lune
+        if: endsWith(steps.pack.outputs.path, '.rbxmx')
+        env:
+          ARTIFACT: ${{ steps.pack.outputs.path }}
+        run: |
+          mkdir -p .temp/tools
+          curl -fsSL https://github.com/lune-org/lune/releases/download/v0.11.2/lune-0.11.2-linux-x86_64.zip -o .temp/tools/lune.zip
+          echo "319d7ffaca3a0c18ce3bea918f05a9c4d92baec66b9dde4b497d528bdead6b7e  .temp/tools/lune.zip" | sha256sum -c -
+          unzip -q .temp/tools/lune.zip -d .temp/tools
+          cat > .temp/check.luau <<'EOF'
+          local fs = require("@lune/fs")
+          local luau = require("@lune/luau")
+          local process = require("@lune/process")
+          local roblox = require("@lune/roblox")
+
+          local models = roblox.deserializeModel(fs.readFile(assert(process.env.ARTIFACT)))
+          local model = assert(models[1])
+          assert(#models == 1 and model.Name == "PlayEarn" and model.ClassName == "ModuleScript")
+          assert(model.Capture.ClassName == "ModuleScript")
+          assert(model.License.ClassName == "StringValue" and #model.License.Value > 0)
+          assert(#luau.compile(model.Source) > 0 and #luau.compile(model.Capture.Source) > 0)
+          EOF
+          .temp/tools/lune run .temp/check.luau
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: engine-sdk
+          path: .temp/release/
+          include-hidden-files: true
+          if-no-files-found: error
+
+  publish:
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093
+        with:
+          name: engine-sdk
+          path: .temp/release
+      - working-directory: .temp/release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum -c SHA256SUMS
+          artifact=$(awk 'NR == 1 {print $2}' SHA256SUMS)
+          if draft=$(gh release view "$RELEASE_TAG" --json isDraft --jq .isDraft); then
+            if [ "$draft" = "false" ]; then exit 0; fi
+            gh release upload "$RELEASE_TAG" "$artifact" SHA256SUMS --clobber
+          else
+            gh release create "$RELEASE_TAG" "$artifact" SHA256SUMS --draft --verify-tag --generate-notes
+          fi
+          gh release edit "$RELEASE_TAG" --draft=false
